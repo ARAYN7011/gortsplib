@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -454,6 +455,18 @@ type setupReq struct {
 	rtpPort  int
 	rtcpPort int
 	res      chan clientRes
+}
+
+type clientSetupRetry int
+
+const (
+	clientSetupRetryTCP clientSetupRetry = iota
+	clientSetupRetryTCPAfterDescribe
+	clientSetupRetryKeyManagement
+)
+
+func (clientSetupRetry) Error() string {
+	return "retry SETUP"
 }
 
 type playReq struct {
@@ -1768,6 +1781,44 @@ func (c *Client) doSetup(
 	rtpPort int,
 	rtcpPort int,
 ) (*base.Response, error) {
+	// Keep the one-time TCP fallback across resets during DESCRIBE.
+	forceTCP := false
+	for {
+		// Failed attempts close their UDP listeners before returning.
+		res, err := c.doSetupAttempt(baseURL, medi, rtpPort, rtcpPort, forceTCP)
+		retryAfterDescribe := errors.Is(err, clientSetupRetryTCPAfterDescribe)
+		switch {
+		case errors.Is(err, clientSetupRetryTCP), retryAfterDescribe:
+			c.OnTransportSwitch(liberrors.ErrClientSwitchToTCPDueToServer{})
+			forceTCP = true
+			rtpPort, rtcpPort = 0, 0
+
+			if retryAfterDescribe {
+				c.baseURL = baseURL
+				c.reset()
+
+				// Some Hikvision cameras require a DESCRIBE before SETUP.
+				if _, _, describeErr := c.doDescribe(c.lastDescribeURL); describeErr != nil {
+					return nil, describeErr
+				}
+			}
+
+		case errors.Is(err, clientSetupRetryKeyManagement):
+			c.axisClientManagedKeys = true
+
+		default:
+			return res, err
+		}
+	}
+}
+
+func (c *Client) doSetupAttempt(
+	baseURL *base.URL,
+	medi *description.Media,
+	rtpPort int,
+	rtcpPort int,
+	forceTCP bool,
+) (*base.Response, error) {
 	err := c.checkState(map[clientState]struct{}{
 		clientStateInitial:   {},
 		clientStatePrePlay:   {},
@@ -1804,6 +1855,9 @@ func (c *Client) doSetup(
 		switch {
 		case c.Protocol != nil:
 			protocol = *c.Protocol
+
+		case forceTCP:
+			protocol = ProtocolTCP
 
 		case hasH264PacketizationMode0(medi.Formats) && (c.state == clientStateInitial || c.state == clientStatePrePlay):
 			c.OnTransportSwitch(liberrors.ErrClientSwitchToTCPDueToH2640{})
@@ -1984,25 +2038,16 @@ func (c *Client) doSetup(
 		return nil, err
 	}
 
+	canSwitchToTCP := !forceTCP && c.setuppedTransport == nil && c.Protocol == nil
 	if res.StatusCode != base.StatusOK {
-		// switch transport automatically
-		if res.StatusCode == base.StatusUnsupportedTransport &&
-			c.setuppedTransport == nil &&
-			c.Protocol == nil {
-			c.OnTransportSwitch(liberrors.ErrClientSwitchToTCPDueToServer{})
-			c.setuppedTransport = &SessionTransport{
-				Protocol: ProtocolTCP,
-				Profile:  th.Profile,
-			}
-
-			return c.doSetup(baseURL, medi, 0, 0)
+		if res.StatusCode == base.StatusUnsupportedTransport && canSwitchToTCP {
+			return nil, clientSetupRetryTCP
 		}
 
 		if res.StatusCode == base.StatusKeyManagementFailure &&
 			strings.ToLower(res.StatusMessage) == "key management failure" &&
 			!c.axisClientManagedKeys {
-			c.axisClientManagedKeys = true
-			return c.doSetup(baseURL, medi, rtpPort, rtcpPort)
+			return nil, clientSetupRetryKeyManagement
 		}
 
 		return nil, liberrors.ErrClientBadStatusCode{Code: res.StatusCode, Message: res.StatusMessage}
@@ -2014,33 +2059,12 @@ func (c *Client) doSetup(
 		return nil, liberrors.ErrClientTransportHeaderInvalid{Err: err}
 	}
 
-	switch protocol {
-	case ProtocolUDP, ProtocolUDPMulticast:
-		if thRes.Protocol == headers.TransportProtocolTCP {
-			// switch transport automatically
-			if c.setuppedTransport == nil && c.Protocol == nil {
-				c.OnTransportSwitch(liberrors.ErrClientSwitchToTCPDueToServer{})
-
-				c.baseURL = baseURL
-
-				c.reset()
-
-				c.setuppedTransport = &SessionTransport{
-					Protocol: ProtocolTCP,
-					Profile:  th.Profile,
-				}
-
-				// some Hikvision cameras require a describe before a setup
-				_, _, err = c.doDescribe(c.lastDescribeURL)
-				if err != nil {
-					return nil, err
-				}
-
-				return c.doSetup(baseURL, medi, 0, 0)
-			}
-
-			return nil, liberrors.ErrClientServerRequestedTCP{}
+	if (protocol == ProtocolUDP || protocol == ProtocolUDPMulticast) && thRes.Protocol == headers.TransportProtocolTCP {
+		if canSwitchToTCP {
+			return nil, clientSetupRetryTCPAfterDescribe
 		}
+
+		return nil, liberrors.ErrClientServerRequestedTCP{}
 	}
 
 	switch protocol {

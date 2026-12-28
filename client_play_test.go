@@ -798,9 +798,10 @@ func TestClientPlayAutomaticProtocol(t *testing.T) {
 	})
 
 	t.Run("switch after tcp response", func(t *testing.T) {
-		l, err := net.Listen("tcp", "localhost:8554")
+		l, err := net.Listen("tcp", "localhost:0")
 		require.NoError(t, err)
 		defer l.Close()
+		streamURL := "rtsp://" + l.Addr().String() + "/teststream"
 
 		serverDone := make(chan struct{})
 		defer func() { <-serverDone }()
@@ -840,7 +841,7 @@ func TestClientPlayAutomaticProtocol(t *testing.T) {
 					StatusCode: base.StatusOK,
 					Header: base.Header{
 						"Content-Type": base.HeaderValue{"application/sdp"},
-						"Content-Base": base.HeaderValue{"rtsp://localhost:8554/teststream/"},
+						"Content-Base": base.HeaderValue{streamURL + "/"},
 					},
 					Body: mediasToSDP(medias),
 				})
@@ -906,7 +907,7 @@ func TestClientPlayAutomaticProtocol(t *testing.T) {
 					StatusCode: base.StatusOK,
 					Header: base.Header{
 						"Content-Type": base.HeaderValue{"application/sdp"},
-						"Content-Base": base.HeaderValue{"rtsp://localhost:8554/teststream/"},
+						"Content-Base": base.HeaderValue{streamURL + "/"},
 					},
 					Body: mediasToSDP(medias),
 				})
@@ -952,15 +953,27 @@ func TestClientPlayAutomaticProtocol(t *testing.T) {
 
 		msgRecv := make(chan struct{})
 		packetRecv := make(chan struct{})
+		var udpListeners []net.PacketConn
+		var udpDeadlineErrors []error
 
 		c := gortsplib.Client{
+			ListenPacket: func(network, address string) (net.PacketConn, error) {
+				pc, err2 := net.ListenPacket(network, address)
+				if err2 == nil {
+					udpListeners = append(udpListeners, pc)
+				}
+				return pc, err2
+			},
 			OnTransportSwitch: func(err error) {
 				require.EqualError(t, err, "switching to TCP because server requested it")
+				for _, pc := range udpListeners {
+					udpDeadlineErrors = append(udpDeadlineErrors, pc.SetReadDeadline(time.Time{}))
+				}
 				close(msgRecv)
 			},
 		}
 
-		err = readAll(&c, "rtsp://localhost:8554/teststream",
+		err = readAll(&c, streamURL,
 			func(_ *description.Media, _ format.Format, _ *rtp.Packet) {
 				close(packetRecv)
 			})
@@ -969,6 +982,10 @@ func TestClientPlayAutomaticProtocol(t *testing.T) {
 
 		<-msgRecv
 		<-packetRecv
+		require.GreaterOrEqual(t, len(udpDeadlineErrors), 2)
+		for _, err := range udpDeadlineErrors {
+			require.ErrorIs(t, err, net.ErrClosed)
+		}
 	})
 
 	t.Run("switch after timeout", func(t *testing.T) {
